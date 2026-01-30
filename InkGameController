@@ -1,0 +1,411 @@
+using UnityEngine;
+using UnityEngine.UI;
+using TMPro;
+using Ink.Runtime;
+using System.Collections;
+using System.Collections.Generic;
+using UnityEngine.Playables;
+using System.Linq;
+using Cinemachine;
+
+[System.Serializable]
+public struct CharacterProfile 
+{ 
+    public string characterName; 
+    public Animator animator; 
+    public Transform rootObject; 
+    public Color nameColor; 
+}
+
+[System.Serializable]
+public struct LocationProfile 
+{ 
+    public string locationName; 
+    public Transform point; 
+}
+
+[System.Serializable]
+public struct PropProfile 
+{ 
+    public string propName; 
+    public GameObject rootObject; 
+}
+
+[System.Serializable]
+public struct TimelineMapping 
+{ 
+    public string id; 
+    public PlayableAsset asset; 
+}
+
+[System.Serializable]
+public struct EffectProfile
+{
+    public string effectName;       
+    public GameObject effectPrefab; 
+}
+
+public class InkGameController : MonoBehaviour
+{
+    [Header("Ink Core")]
+    public TextAsset mainInkAsset;
+
+    [Header("UI Components")]
+    public GameObject dialoguePanel;
+    public GameObject namePanel;
+    public TextMeshProUGUI nameText;
+    public TextMeshProUGUI contentText;
+    public Transform choiceContainer;
+    public Button choiceButtonPrefab;
+    public Button continueButton;
+
+    [Header("Input System")]
+    public GameObject inputPanel;
+    public TMP_InputField inputField;
+    public Button confirmButton;
+    public TextMeshProUGUI inputPromptText;
+
+    [Header("Visual Effects")]
+    public GameObject flashbackObject;
+    public CanvasGroup fadeOverlay;
+
+    [Header("Cinemachine")]
+    private CinemachineVirtualCamera[] allVirtualCameras;
+
+    [Header("Timeline System")]
+    public PlayableDirector mainDirector;
+    public List<TimelineMapping> timelineLibrary;
+
+    [Header("Profiles")]
+    public List<CharacterProfile> characterProfiles;
+    public List<LocationProfile> locationProfiles;
+    public List<PropProfile> propProfiles;
+
+    [Header("VFX Configuration")]
+    public List<EffectProfile> effectProfiles; 
+    public Transform uiEffectContainer;        
+
+    [Header("Settings")]
+    public float typingSpeed = 0.05f;
+
+    [Header("Development Mode")]
+    public bool isDebugMode = false;      
+    public string debugStoryID = ""; 
+
+    private Story story;
+    private Coroutine typingCoroutine;
+    private Coroutine autoAdvanceCoroutine;
+    private Coroutine fadeCoroutine;
+    private bool isTyping = false;
+    private bool isCutsceneMode = false;
+    private string currentInputTargetVariable = "";
+
+    void Awake()
+    {
+        if (mainInkAsset == null) { Debug.LogError("Missing Main Ink Asset"); return; }
+        story = new Story(mainInkAsset.text);
+
+        continueButton.onClick.AddListener(OnClickContinue);
+        if (confirmButton != null) confirmButton.onClick.AddListener(OnSubmitInput);
+
+        InitializeUI();
+        allVirtualCameras = FindObjectsOfType<CinemachineVirtualCamera>();
+    }
+
+    void Start()
+    {
+        if (isDebugMode && !string.IsNullOrEmpty(debugStoryID))
+        {
+            PlayChapter(debugStoryID);
+        }
+    }
+
+    private void InitializeUI()
+    {
+        if (inputPanel != null) inputPanel.SetActive(false);
+        if (dialoguePanel != null) dialoguePanel.SetActive(false);
+        if (fadeOverlay != null)
+        {
+            fadeOverlay.alpha = 0f;
+            fadeOverlay.blocksRaycasts = false;
+        }
+    }
+
+    public void PlayChapter(string chapterKnotName)
+    {
+        ResetStage();
+        if (dialoguePanel != null) dialoguePanel.SetActive(true);
+        try
+        {
+            story.ChoosePathString(chapterKnotName);
+            RefreshView();
+        }
+        catch (System.Exception e)
+        {
+            Debug.LogError($"Ink Knot not found: {chapterKnotName}. {e.Message}");
+        }
+    }
+
+    void OnSubmitInput()
+    {
+        if (inputField == null) return;
+        string content = inputField.text.Trim();
+        if (string.IsNullOrEmpty(content)) return;
+
+        if (!string.IsNullOrEmpty(currentInputTargetVariable) && story.variablesState.Contains(currentInputTargetVariable))
+            story.variablesState[currentInputTargetVariable] = content;
+
+        inputPanel.SetActive(false);
+        RefreshView();
+
+        if (continueButton != null && !isCutsceneMode)
+            continueButton.gameObject.SetActive(true);
+    }
+
+    void ResetStage()
+    {
+        foreach (var charProf in characterProfiles)
+            if (charProf.rootObject != null) charProf.rootObject.gameObject.SetActive(false);
+        foreach (var propProf in propProfiles)
+            if (propProf.rootObject != null) propProf.rootObject.SetActive(false);
+    }
+
+    public void OnClickContinue()
+    {
+        if (isCutsceneMode) return;
+        if (isTyping) 
+        { 
+            StopCoroutine(typingCoroutine); 
+            contentText.text = story.currentText.Trim(); 
+            isTyping = false; 
+            return; 
+        }
+        if (story.canContinue || story.currentChoices.Count > 0) RefreshView(); 
+        else CloseDialogue();
+    }
+
+    void RefreshView()
+    {
+        if (autoAdvanceCoroutine != null) StopCoroutine(autoAdvanceCoroutine);
+        foreach (Transform child in choiceContainer) Destroy(child.gameObject);
+        choiceContainer.gameObject.SetActive(false);
+
+        if (story.canContinue)
+        {
+            string text = story.Continue();
+            SetSpeakerStyle("");
+            HandleTags(story.currentTags);
+
+            if (inputPanel != null && inputPanel.activeSelf)
+            {
+                dialoguePanel.SetActive(true);
+                contentText.text = "";
+                inputPromptText.gameObject.SetActive(true);
+                inputPromptText.text = text.Trim();
+                continueButton.gameObject.SetActive(false);
+            }
+            else
+            {
+                dialoguePanel.SetActive(true);
+                if (inputPromptText != null) inputPromptText.gameObject.SetActive(false);
+                if (typingCoroutine != null) StopCoroutine(typingCoroutine);
+                if (!string.IsNullOrWhiteSpace(text)) typingCoroutine = StartCoroutine(Typewriter(text.Trim()));
+                continueButton.gameObject.SetActive(!isCutsceneMode);
+            }
+        }
+        else if (story.currentChoices.Count > 0)
+        {
+            if (isCutsceneMode) ExitCutsceneMode();
+            DisplayChoices();
+        }
+        else CloseDialogue();
+    }
+
+    void HandleTags(List<string> tags)
+    {
+        float autoWaitTime = 0f;
+        foreach (string t in tags)
+        {
+            string[] split = t.Split(':');
+            string key = split[0].Trim().ToLower();
+            string p1 = split.Length > 1 ? split[1].Trim() : "";
+
+            switch (key)
+            {
+                case "speaker": SetSpeakerStyle(p1); break;
+                case "focus": SetCameraFocus(p1); break;
+                case "camera": SwitchCamera(p1); break;
+                case "input": OpenInputField(p1); break;
+                case "flashback": if (flashbackObject != null) flashbackObject.SetActive(p1 == "start"); break;
+                case "timeline":
+                    string p2 = split.Length > 2 ? split[2].Trim() : "";
+                    if (p1 == "play") { PlayTimelineById(p2); EnterCutsceneMode(); }
+                    else if (p1 == "stop") { mainDirector.Stop(); ExitCutsceneMode(); }
+                    break;
+                case "wait": float.TryParse(p1, out autoWaitTime); break;
+                case "anim":
+                    string[] animArgs = p1.Split(',');
+                    if (animArgs.Length == 2) PlayCharacterAnimation(animArgs[0].Trim(), animArgs[1].Trim());
+                    break;
+                case "move":
+                    string[] moveArgs = p1.Split(',');
+                    if (moveArgs.Length == 2) MoveObject(moveArgs[0].Trim(), moveArgs[1].Trim());
+                    break;
+                case "active":
+                    string[] activeArgs = p1.Split(',');
+                    if (activeArgs.Length == 2) SetObjectActive(activeArgs[0].Trim(), activeArgs[1].Trim().ToLower() == "true");
+                    break;
+                case "fade":
+                    string[] fadeArgs = p1.Split(',');
+                    float dur = fadeArgs.Length > 1 ? float.Parse(fadeArgs[1]) : 1.0f;
+                    if (fadeCoroutine != null) StopCoroutine(fadeCoroutine);
+                    fadeCoroutine = StartCoroutine(FadeRoutine(fadeArgs[0].Trim().ToLower() == "out" ? 1f : 0f, dur));
+                    break;
+                case "effect": PlayEffect(p1); break;
+            }
+        }
+        if (isCutsceneMode && autoWaitTime > 0) autoAdvanceCoroutine = StartCoroutine(AutoAdvance(autoWaitTime));
+    }
+
+    IEnumerator FadeRoutine(float targetAlpha, float duration)
+    {
+        if (fadeOverlay == null) yield break;
+        float startAlpha = fadeOverlay.alpha;
+        float timer = 0f;
+        fadeOverlay.blocksRaycasts = targetAlpha > 0.1f;
+        while (timer < duration)
+        {
+            timer += Time.deltaTime;
+            fadeOverlay.alpha = Mathf.Lerp(startAlpha, targetAlpha, timer / duration);
+            yield return null;
+        }
+        fadeOverlay.alpha = targetAlpha;
+    }
+
+    void SetCameraFocus(string targetName)
+    {
+        Transform target = null;
+        var charProf = characterProfiles.Find(x => x.characterName == targetName);
+        if (charProf.rootObject != null) target = charProf.rootObject;
+        else
+        {
+            var prop = propProfiles.Find(x => x.propName == targetName);
+            if (prop.rootObject != null) target = prop.rootObject.transform;
+        }
+
+        if (target != null && allVirtualCameras.Length > 0)
+        {
+            var activeCam = allVirtualCameras.OrderByDescending(c => c.Priority).First();
+            activeCam.LookAt = target;
+            activeCam.Follow = target;
+        }
+    }
+
+    void PlayCharacterAnimation(string name, string stateName)
+    {
+        CharacterProfile profile = characterProfiles.Find(x => x.characterName == name);
+        if (profile.animator != null)
+        {
+            profile.animator.CrossFade(stateName, 0.1f);
+        }
+    }
+
+    void MoveObject(string targetName, string locName)
+    {
+        LocationProfile loc = locationProfiles.Find(x => x.locationName == locName);
+        if (loc.point == null) return;
+
+        Transform target = null;
+        var charProf = characterProfiles.Find(x => x.characterName == targetName);
+        if (charProf.rootObject != null) target = charProf.rootObject;
+        else target = propProfiles.Find(x => x.propName == targetName).rootObject?.transform;
+
+        if (target != null)
+        {
+            target.SetParent(loc.point);
+            target.localPosition = Vector3.zero;
+            target.localRotation = Quaternion.identity;
+        }
+    }
+
+    void SetObjectActive(string name, bool isActive)
+    {
+        var charProf = characterProfiles.Find(x => x.characterName == name);
+        if (charProf.rootObject != null) charProf.rootObject.gameObject.SetActive(isActive);
+        else propProfiles.Find(x => x.propName == name).rootObject?.SetActive(isActive);
+    }
+
+    void PlayEffect(string effectName)
+    {
+        var profile = effectProfiles.Find(x => x.effectName == effectName);
+        if (profile.effectPrefab != null)
+        {
+            GameObject fx = Instantiate(profile.effectPrefab, uiEffectContainer != null ? uiEffectContainer : transform);
+            fx.transform.localPosition = Vector3.zero;
+            Destroy(fx, 3.0f);
+        }
+    }
+
+    void SwitchCamera(string cameraName)
+    {
+        foreach (var cam in allVirtualCameras) cam.Priority = (cam.name == cameraName) ? 20 : 10;
+    }
+
+    void OpenInputField(string targetVariable)
+    {
+        currentInputTargetVariable = targetVariable;
+        inputPanel.SetActive(true);
+        continueButton.gameObject.SetActive(false);
+    }
+
+    void PlayTimelineById(string timelineID)
+    {
+        TimelineMapping mapping = timelineLibrary.Find(x => x.id == timelineID);
+        if (mapping.asset != null)
+        {
+            mainDirector.playableAsset = mapping.asset;
+            mainDirector.Play();
+        }
+    }
+
+    void EnterCutsceneMode() { isCutsceneMode = true; continueButton.gameObject.SetActive(false); }
+    void ExitCutsceneMode() { isCutsceneMode = false; continueButton.gameObject.SetActive(true); }
+
+    IEnumerator Typewriter(string text)
+    {
+        isTyping = true;
+        contentText.text = "";
+        for (int i = 0; i <= text.Length; i++)
+        {
+            contentText.text = text.Substring(0, i);
+            yield return new WaitForSeconds(typingSpeed);
+        }
+        isTyping = false;
+    }
+
+    void DisplayChoices()
+    {
+        continueButton.gameObject.SetActive(false);
+        choiceContainer.gameObject.SetActive(true);
+        foreach (Choice choice in story.currentChoices)
+        {
+            Button btn = Instantiate(choiceButtonPrefab, choiceContainer);
+            btn.GetComponentInChildren<TextMeshProUGUI>().text = choice.text;
+            btn.onClick.AddListener(() => { story.ChooseChoiceIndex(choice.index); RefreshView(); });
+        }
+    }
+
+    void SetSpeakerStyle(string name)
+    {
+        bool hasName = !string.IsNullOrEmpty(name) && name != "Narrator";
+        namePanel.SetActive(hasName);
+        if (hasName)
+        {
+            nameText.text = name;
+            var profile = characterProfiles.Find(x => x.characterName == name);
+            namePanel.GetComponent<Image>().color = profile.nameColor;
+        }
+    }
+
+    void CloseDialogue() => dialoguePanel.SetActive(false);
+}
